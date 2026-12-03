@@ -8,6 +8,7 @@ import { fetchAll } from "@/lib/fetchAll";
 import { createClient } from "@/lib/supabase/server";
 
 import InjuryReserve, { type ReserveEntry } from "./InjuryReserve";
+import ReleasePlayer from "./ReleasePlayer";
 import PitchLineup, { type Formation, type SquadPlayer } from "./PitchLineup";
 import { saveLineup } from "./actions";
 
@@ -604,6 +605,20 @@ export default async function TeamPage({
             droppable={players.filter((player) => !reservedIds.has(player.id)).map(entryOf)}
           />
         </div>
+      ) : null}
+
+      {/* Reserved players are listed too: a long-term absentee you've given up
+          on is exactly who you might want to release, and keeping him off this
+          list would mean the only way to free the spot is to activate him
+          first. */}
+      {league.status === "active" ? (
+        <ReleasePlayer
+          leagueId={league.id}
+          squad={players.map((player) => ({
+            ...entryOf(player),
+            reserved: reservedIds.has(player.id),
+          }))}
+        />
       ) : null}
 
       {/* Last: this is about the season, not about this week's team sheet. */}
