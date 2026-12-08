@@ -43,10 +43,14 @@ type SearchParams = Promise<{
   page?: string;
   league?: string;
   owner?: string;
+  sort?: string;
 }>;
 
 const PAGE_SIZE = 50;
 const POSITIONS = ["GK", "DEF", "MID", "FWD"] as const;
+
+/** PostgREST's own response ceiling. Asking for more returns this many. */
+const ROW_CAP = 1000;
 
 export const dynamic = "force-dynamic";
 
@@ -110,7 +114,6 @@ export default async function PlayersPage({ searchParams }: { searchParams: Sear
     .from("players")
     .select(
       "id, display_name, position, shirt_number, photo_url, availability, news, expected_return, clubs (short_name, name)",
-      { count: "exact" },
     )
     .eq("is_active", true);
 
@@ -125,15 +128,56 @@ export default async function PlayersPage({ searchParams }: { searchParams: Sear
     if (ownerFilter === "taken") query = query.in("id", ownedIds);
   }
 
-  const from = (page - 1) * PAGE_SIZE;
-  const {
-    data: players,
-    count,
-    error,
-  } = await query
+  // Points are per league, because scoring rules are. Without a league in
+  // context there is nothing to sort by, so the option isn't offered.
+  const sort = params.sort === "points" && activeLeagueId ? "points" : "name";
+
+  const { data: pointRows } = activeLeagueId
+    ? await supabase
+        .from("player_season_points")
+        .select("player_id, points")
+        .eq("league_id", activeLeagueId)
+        .range(0, ROW_CAP - 1)
+        .returns<{ player_id: string; points: number }[]>()
+    : { data: null };
+
+  const seasonPoints = new Map(
+    (pointRows ?? []).map((row) => [row.player_id, Number(row.points)]),
+  );
+
+  // The whole filtered set rather than one page.
+  //
+  // Sorting by points can't be done in SQL here: the totals live in another
+  // relation, keyed by league, and PostgREST can't order a parent by an
+  // embedded column. Sorting a page after fetching it would order fifty rows
+  // and present them as the top fifty — wrong in a way that looks right.
+  //
+  // Affordable because the pool is bounded at roughly 576 active players. Not
+  // routed through fetchAll deliberately: that helper swallows errors, and a
+  // silent empty list here is indistinguishable from "nobody matches", which is
+  // precisely the equivalence that hid the navigation bug for an hour.
+  const { data: allPlayers, error } = await query
     .order("display_name")
-    .range(from, from + PAGE_SIZE - 1)
+    .range(0, ROW_CAP - 1)
     .returns<PlayerRow[]>();
+
+  // PostgREST caps a response at ROW_CAP and says nothing about it. Checked
+  // rather than assumed, because the day the pool outgrows it the symptom would
+  // be a sort that is quietly only sorting part of the league.
+  const truncated = (allPlayers ?? []).length >= ROW_CAP;
+
+  const sorted =
+    sort === "points"
+      ? [...(allPlayers ?? [])].sort(
+          (a, b) =>
+            (seasonPoints.get(b.id) ?? 0) - (seasonPoints.get(a.id) ?? 0) ||
+            a.display_name.localeCompare(b.display_name),
+        )
+      : (allPlayers ?? []);
+
+  const from = (page - 1) * PAGE_SIZE;
+  const players = sorted.slice(from, from + PAGE_SIZE);
+  const count = sorted.length;
 
   // Expected performance for the next gameweek. League-agnostic, so this page
   // can show it without knowing which league you're looking from.
@@ -166,6 +210,7 @@ export default async function PlayersPage({ searchParams }: { searchParams: Sear
     if (params.club) next.set("club", params.club);
     if (activeLeagueId) next.set("league", activeLeagueId);
     if (ownerFilter) next.set("owner", ownerFilter);
+    if (sort !== "name") next.set("sort", sort);
     if (target > 1) next.set("page", String(target));
     const value = next.toString();
     return value ? `/players?${value}` : "/players";
@@ -248,10 +293,26 @@ export default async function PlayersPage({ searchParams }: { searchParams: Sear
           </select>
         ) : null}
 
+        {/* Only offered with a league in context: points come from that
+            league's scoring rules, so without one there is nothing to sort by. */}
+        {activeLeagueId ? (
+          <select name="sort" defaultValue={sort} className="select" suppressHydrationWarning>
+            <option value="name">A to Z</option>
+            <option value="points">Points this season</option>
+          </select>
+        ) : null}
+
         <button className="btn btn-ghost">Filter</button>
       </form>
 
       {error ? <p className="notice notice-error">{error.message}</p> : null}
+
+      {truncated ? (
+        <p className="notice notice-error">
+          Only the first {ROW_CAP} players were read, so this list — and any sorting of it
+          — is incomplete. Narrow the filters.
+        </p>
+      ) : null}
 
       <div className="flex flex-wrap items-baseline justify-between gap-x-6 gap-y-2">
         <p className="text-sm dim">
@@ -287,6 +348,17 @@ export default async function PlayersPage({ searchParams }: { searchParams: Sear
                 />
               </span>
               <span className="text-sm dim">{player.clubs?.short_name ?? "—"}</span>
+              {/* Shown whenever a league is in context, not only when sorting by
+                  it — ordering a list by a number it doesn't display just reads
+                  as the order having gone wrong. */}
+              {activeLeagueId ? (
+                <span
+                  className="numeric w-14 text-right text-sm"
+                  title="Points scored this season under this league's rules"
+                >
+                  {seasonPoints.has(player.id) ? seasonPoints.get(player.id) : "–"}
+                </span>
+              ) : null}
               <span
                 className="numeric w-24 text-right text-xs dim"
                 title={
